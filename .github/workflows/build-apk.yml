@@ -32,7 +32,6 @@ jobs:
             fi
             echo "Unzipping $ZIP_FILE into build_work..."
             unzip -qo "$ZIP_FILE" -d build_work
-            # If ZIP had a single wrapper folder, flatten it
             if [ ! -f "build_work/package.json" ]; then
               SUBDIR=$(find build_work -maxdepth 2 -name "package.json" -printf "%h\n" | head -n 1)
               if [ -n "$SUBDIR" ]; then
@@ -41,14 +40,13 @@ jobs:
             fi
           fi
           ls -la build_work
-          ls -la build_work/www
 
-      - name: 3. Setup Node.js 20 & Java 17
+      - name: 3. Setup Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
 
-      - name: 4. Setup Java 17 (JDK for Android Gradle)
+      - name: 4. Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
@@ -62,13 +60,12 @@ jobs:
           REPO="${{ github.repository }}"
           echo "version=$APP_VER" >> $GITHUB_OUTPUT
           echo "code=$APP_CODE" >> $GITHUB_OUTPUT
-          echo "Building version $APP_VER (code $APP_CODE) for $REPO"
 
           sed -i "s|__APP_VERSION__|$APP_VER|g" build_work/www/index.html
           sed -i "s|__GITHUB_REPO__|$REPO|g" build_work/www/index.html
           sed -i "s|window.SE_DATA_VERSION = \"[^\"]*\"|window.SE_DATA_VERSION = \"$APP_VER\"|g" build_work/www/patterns-data.js
 
-      - name: 6. Publish Silent OTA Content Branch (ota-live — Zero Secrets!)
+      - name: 6. Publish Silent OTA Content Branch (ota-live)
         run: |
           set -e
           APP_VER="${{ steps.ver.outputs.version }}"
@@ -89,17 +86,27 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add patterns-data.js ota-manifest.json
           git commit -m "Silent OTA data update v$APP_VER"
-          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
-          git push --force origin ota-live
-          echo "Published Silent OTA v$APP_VER to ota-live branch!"
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          git push --force origin ota-live || echo "OTA push skipped"
 
-      - name: 7. Install Capacitor, Patch 120Hz + Native TTS + Signing & Build Release APK
+      - name: 7. Install Capacitor, Auto-Fix Signing Order, Patch 120Hz & Build APK
         working-directory: build_work
         env:
           APP_VERSION_NAME: ${{ steps.ver.outputs.version }}
           APP_VERSION_CODE: ${{ steps.ver.outputs.code }}
         run: |
           set -e
+          node -e '
+            const fs = require("fs");
+            const p = "scripts/enable-120hz.js";
+            const lines = fs.readFileSync(p, "utf8").split("\n");
+            const i = lines.findIndex(l => l.includes("gradle.replace(/buildTypes"));
+            if (i !== -1 && lines[i + 1] && lines[i + 1].includes("gradle.replace(/release")) {
+              [lines[i], lines[i + 1]] = [lines[i + 1], lines[i]];
+              fs.writeFileSync(p, lines.join("\n"), "utf8");
+              console.log("Fixed signingConfigs order in enable-120hz.js!");
+            }
+          '
           npm install --no-audit --no-fund
           npx cap add android
           npx cap sync android
@@ -125,7 +132,7 @@ jobs:
           name: SpeakEasy-Patterns-Pro-APK
           path: SpeakEasy-Patterns-Pro.apk
 
-      - name: 10. Auto-Publish GitHub Release (Triggers In-App Auto-Update!)
+      - name: 10. Auto-Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.ver.outputs.version }}
