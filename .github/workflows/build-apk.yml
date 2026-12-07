@@ -1,0 +1,142 @@
+name: Build SpeakEasy Patterns Pro APK (120Hz + Silent OTA + Zero Secrets)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 1. Checkout repository
+        uses: actions/checkout@v4
+
+      - name: 2. Auto-detect & Unzip Project (Supports Direct ZIP Upload!)
+        id: prep
+        run: |
+          set -e
+          mkdir -p build_work
+          if [ -f "package.json" ] && [ -d "www" ]; then
+            echo "Found extracted project in repository root."
+            cp -r package.json capacitor.config.json www scripts assets signing build_work/ 2>/dev/null || true
+          else
+            ZIP_FILE=$(ls -1t speakeasy*.zip *.zip 2>/dev/null | head -n 1 || true)
+            if [ -z "$ZIP_FILE" ]; then
+              echo "ERROR: Neither package.json nor a .zip project archive was found!"
+              exit 1
+            fi
+            echo "Unzipping $ZIP_FILE into build_work..."
+            unzip -qo "$ZIP_FILE" -d build_work
+            # If ZIP had a single wrapper folder, flatten it
+            if [ ! -f "build_work/package.json" ]; then
+              SUBDIR=$(find build_work -maxdepth 2 -name "package.json" -printf "%h\n" | head -n 1)
+              if [ -n "$SUBDIR" ]; then
+                mv "$SUBDIR"/* build_work/ 2>/dev/null || true
+              fi
+            fi
+          fi
+          ls -la build_work
+          ls -la build_work/www
+
+      - name: 3. Setup Node.js 20 & Java 17
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: 4. Setup Java 17 (JDK for Android Gradle)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: 5. Inject Version & Repo for Silent OTA + Auto-Update
+        id: ver
+        run: |
+          APP_VER="3.0.${{ github.run_number }}"
+          APP_CODE=$((300 + ${{ github.run_number }}))
+          REPO="${{ github.repository }}"
+          echo "version=$APP_VER" >> $GITHUB_OUTPUT
+          echo "code=$APP_CODE" >> $GITHUB_OUTPUT
+          echo "Building version $APP_VER (code $APP_CODE) for $REPO"
+
+          sed -i "s|__APP_VERSION__|$APP_VER|g" build_work/www/index.html
+          sed -i "s|__GITHUB_REPO__|$REPO|g" build_work/www/index.html
+          sed -i "s|window.SE_DATA_VERSION = \"[^\"]*\"|window.SE_DATA_VERSION = \"$APP_VER\"|g" build_work/www/patterns-data.js
+
+      - name: 6. Publish Silent OTA Content Branch (ota-live — Zero Secrets!)
+        run: |
+          set -e
+          APP_VER="${{ steps.ver.outputs.version }}"
+          mkdir -p /tmp/ota_pub
+          cp build_work/www/patterns-data.js /tmp/ota_pub/patterns-data.js
+          cat <<EOF > /tmp/ota_pub/ota-manifest.json
+          {
+            "app": "speakeasy-patterns-pro",
+            "dataVersion": "$APP_VER",
+            "updatedAt": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")",
+            "file": "patterns-data.js"
+          }
+          EOF
+
+          cd /tmp/ota_pub
+          git init -b ota-live
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add patterns-data.js ota-manifest.json
+          git commit -m "Silent OTA data update v$APP_VER"
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          git push --force origin ota-live
+          echo "Published Silent OTA v$APP_VER to ota-live branch!"
+
+      - name: 7. Install Capacitor, Patch 120Hz + Native TTS + Signing & Build Release APK
+        working-directory: build_work
+        env:
+          APP_VERSION_NAME: ${{ steps.ver.outputs.version }}
+          APP_VERSION_CODE: ${{ steps.ver.outputs.code }}
+        run: |
+          set -e
+          npm install --no-audit --no-fund
+          npx cap add android
+          npx cap sync android
+          node scripts/enable-120hz.js
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: 8. Prepare Final Signed APK
+        run: |
+          set -e
+          APK_SRC=$(find build_work/android/app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          if [ -z "$APK_SRC" ]; then
+            echo "ERROR: Release APK not found!"
+            exit 1
+          fi
+          cp "$APK_SRC" "SpeakEasy-Patterns-Pro.apk"
+          ls -lh SpeakEasy-Patterns-Pro.apk
+
+      - name: 9. Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SpeakEasy-Patterns-Pro-APK
+          path: SpeakEasy-Patterns-Pro.apk
+
+      - name: 10. Auto-Publish GitHub Release (Triggers In-App Auto-Update!)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: SpeakEasy Patterns Pro v${{ steps.ver.outputs.version }}
+          body: |
+            🚀 **SpeakEasy Patterns Pro v${{ steps.ver.outputs.version }}** (120Hz Smooth Edition)
+            - ✅ සම්පූර්ණ ඉංග්‍රීසි රටා 145 × උදාහරණ 4 = වාක්‍ය 580
+            - ✅ 120Hz Smooth Scrolling + Native Offline Android TTS
+            - ✅ Silent OTA Content Updates + Auto-Update Ready
+            - ✅ 100% Free, Offline & Ad-Free
+          files: SpeakEasy-Patterns-Pro.apk
+          generate_release_notes: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
